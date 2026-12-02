@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.7](https://github.com/Iron-Sheepdog/devops-workflows/compare/v2.2.6...v2.2.7) (2026-12-02)
+
+
+### Continuous Integration
+
+* **gemini-review:** default the review model to gemini-4-neon ([#51](https://github.com/Iron-Sheepdog/devops-workflows/issues/51)) ([0c2d3c6](https://github.com/Iron-Sheepdog/devops-workflows/commit/0c2d3c6c891b95aae471107e2b0759c6093dc701))
+
 ## [2.2.6](https://github.com/Iron-Sheepdog/devops-workflows/compare/v2.2.5...v2.2.6) (2026-11-23)
 
 
