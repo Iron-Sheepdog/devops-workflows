@@ -147,6 +147,14 @@ jobs:
             exit 0
           fi
 
+          # A caller that triggers on labeled without filtering the label in its
+          # own if: shouldn't review because some other label was added.
+          if [ "${EVENT_ACTION}" = 'labeled' ]; then
+            echo "Another label was added. Only the ${RERUN_LABEL} label asks for a review."
+            echo 'review=false' >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
           if ! review_ids=$(gh api --paginate "repos/${REPOSITORY}/pulls/${PULL_REQUEST_NUMBER}/reviews" \
             --jq '.[] | select(.state != "PENDING" and .user.type == "Bot" and ((.body // "") | contains("<!-- gemini-review-summary -->"))) | .id'); then
             echo "::warning::Couldn't list the pull request's reviews, so this run reviews it."
@@ -167,6 +175,7 @@ jobs:
           PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
           RERUN_LABEL: '${{ inputs.rerun_label }}'
           LABEL_REQUESTED: "${{ github.event.action == 'labeled' && github.event.label.name == inputs.rerun_label }}"
+          EVENT_ACTION: '${{ github.event.action }}'
 
   gemini-review:
     name: Gemini Code Review
