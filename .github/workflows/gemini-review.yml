@@ -671,9 +671,13 @@ jobs:
           hidden=0
           while IFS=$'\t' read -r _ is_minimized review_id; do
             [ "${is_minimized}" = 'false' ] || continue
-            gh api graphql -f query='mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) { clientMutationId } }' \
-              -f id="${review_id}" --silent
-            hidden=$(( hidden + 1 ))
+            # One failed mutation shouldn't stop the rest from being hidden.
+            if gh api graphql -f query='mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) { clientMutationId } }' \
+              -f id="${review_id}" --silent; then
+              hidden=$(( hidden + 1 ))
+            else
+              echo "::warning::Couldn't hide review ${review_id}."
+            fi
           done < <(printf '%s\n' "${review_ids}" | awk 'NF && NR > 1')
           echo "Hid ${hidden} earlier review summary(ies) as outdated."
         env:
