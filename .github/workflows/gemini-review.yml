@@ -155,7 +155,7 @@ jobs:
             exit 0
           fi
 
-          if ! review_ids=$(gh api --paginate "repos/${REPOSITORY}/pulls/${PULL_REQUEST_NUMBER}/reviews" \
+          if ! review_ids=$(gh api --paginate "repos/${REPOSITORY}/pulls/${PULL_REQUEST_NUMBER}/reviews?per_page=100" \
             --jq '.[] | select(.state != "PENDING" and .user.type == "Bot" and ((.body // "") | contains("<!-- gemini-review-summary -->"))) | .id'); then
             echo "::warning::Couldn't list the pull request's reviews, so this run reviews it."
             echo 'review=true' >> "${GITHUB_OUTPUT}"
