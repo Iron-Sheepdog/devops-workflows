@@ -70,19 +70,21 @@ For Dependabot, use `github.actor != 'dependabot[bot]'`. Both conditions can be 
 
 ### Optional inputs — Gemini Code Review
 
-| Input                            | Default             | Description                                                                                                                                                                                                                                                                 |
-| -------------------------------- | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `additional_context`             | _(empty)_           | Extra instructions for the review (e.g. `"Focus on security vulnerabilities"`).                                                                                                                                                                                             |
-| `gemini_model`                   | `gemini-4-neon`     | Gemini model used for the review.                                                                                                                                                                                                                                           |
-| `upload_artifacts`               | `false`             | Upload the Gemini CLI's `stdout.log`, `stderr.log`, and `telemetry.log` as a workflow artifact (`gemini-output`) for diagnostics.                                                                                                                                           |
-| `gemini_debug`                   | `false`             | Enable Gemini CLI debug logging and stream responses to the job log. May expose sensitive content; turn on only when diagnosing issues.                                                                                                                                     |
-| `gemini_cli_version`             | `0.69.0`            | Gemini CLI version to install. Pinned because 0.70.0 fails to install the code-review extension (`Use of "GIT_CONFIG_SYSTEM" is not permitted without enabling allowUnsafeConfigPaths`, from its simple-git v4 upgrade). Set `latest` to opt out of the pin.              |
-| `max_session_turns`              | `100`               | Model turns before the review stops with `FatalTurnLimitedError`. The prompt tells the model this budget. See [Large pull requests](#large-pull-requests).                                                                                                                  |
-| `timeout_minutes`                | `15`                | Wall-clock minutes before the review job is cancelled. The Gemini step gets two minutes less, so a review that runs long still posts its drafted comments as a partial review. On a 38-file, 7,400-line PR the review job took up to 11 minutes in testing.                 |
-| `gcp_project_id`                 | `iron-sheepdog-dev` | GCP project the review authenticates against via Workload Identity Federation. Use `isd-ai-innovation` for internal OpEx/analyst repos.                                                                                                                                     |
-| `gcp_location`                   | `global`            | GCP location for Vertex AI inference. `gemini-4-argon` isn't served on regional endpoints like `us-central1`, so keep `global`.                                                                                                                                             |
-| `gcp_workload_identity_provider` | _(empty)_           | Overrides the WIF provider to impersonate. Falls back to the caller's `VERTEX_WIF_PROVIDER` repository/organization variable if omitted.                                                                                                                                    |
-| `gcp_service_account`            | _(empty)_           | Overrides the service account to impersonate. Falls back to the caller's `VERTEX_REVIEW_SA` repository/organization variable if omitted.                                                                                                                                    |
+| Input                            | Default             | Description                                                                                                                                                                                                                                                  |
+| -------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `additional_context`             | _(empty)_           | Extra instructions for the review (e.g. `"Focus on security vulnerabilities"`).                                                                                                                                                                              |
+| `gemini_model`                   | `gemini-4-neon`     | Gemini model used for the review.                                                                                                                                                                                                                            |
+| `upload_artifacts`               | `false`             | Upload the Gemini CLI's `stdout.log`, `stderr.log`, and `telemetry.log` as a workflow artifact (`gemini-output`) for diagnostics.                                                                                                                            |
+| `gemini_debug`                   | `false`             | Enable Gemini CLI debug logging and stream responses to the job log. May expose sensitive content; turn on only when diagnosing issues.                                                                                                                      |
+| `gemini_cli_version`             | `0.69.0`            | Gemini CLI version to install. Pinned because 0.70.0 fails to install the code-review extension (`Use of "GIT_CONFIG_SYSTEM" is not permitted without enabling allowUnsafeConfigPaths`, from its simple-git v4 upgrade). Set `latest` to opt out of the pin. |
+| `max_session_turns`              | `100`               | Model turns before the review stops with `FatalTurnLimitedError`. The prompt tells the model this budget. See [Large pull requests](#large-pull-requests).                                                                                                   |
+| `timeout_minutes`                | `15`                | Wall-clock minutes before the review job is cancelled. The Gemini step gets two minutes less, so a review that runs long still posts its drafted comments as a partial review. On a 38-file, 7,400-line PR the review job took up to 11 minutes in testing.  |
+| `gcp_project_id`                 | `iron-sheepdog-dev` | GCP project the review authenticates against via Workload Identity Federation. Use `isd-ai-innovation` for internal OpEx/analyst repos.                                                                                                                      |
+| `gcp_location`                   | `global`            | GCP location for Vertex AI inference. `gemini-4-argon` isn't served on regional endpoints like `us-central1`, so keep `global`.                                                                                                                              |
+| `gcp_workload_identity_provider` | _(empty)_           | Overrides the WIF provider to impersonate. Falls back to the caller's `VERTEX_WIF_PROVIDER` repository/organization variable if omitted.                                                                                                                     |
+| `gcp_service_account`            | _(empty)_           | Overrides the service account to impersonate. Falls back to the caller's `VERTEX_REVIEW_SA` repository/organization variable if omitted.                                                                                                                     |
+| `review_once`                    | `false`             | Review a pull request only until it has a submitted Gemini review; later pushes skip it. Adding `rerun_label` still runs a review. See [Reviewing once, re-reviewing on request](#reviewing-once-re-reviewing-on-request).                                   |
+| `rerun_label`                    | `gemini-review`     | Label that asks for a review when added to the pull request. The workflow removes it when the run starts, so it can be added again.                                                                                                                          |
 
 Pass them via `with:` in the calling job:
 
@@ -149,6 +151,64 @@ These are prompt-level instructions honored on a best-effort basis by the model,
 deterministically enforced — expect a few rounds of drift on any given PR. See
 [issue #22](https://github.com/Iron-Sheepdog/devops-workflows/issues/22) for the full rationale and
 follow-up ideas (e.g. incremental re-review of only the delta since the last reviewed commit).
+
+### Reviewing once, re-reviewing on request
+
+Every review reads the whole pull request, so re-reviewing on each push multiplies the Vertex AI
+token cost of a long-lived PR. One `internal_app` release PR took 32 reviews over two days. With
+`review_once: true` a pull request is reviewed until it has a submitted Gemini review, and after
+that only when someone adds the `rerun_label` label (`gemini-review` by default):
+
+- **"Reviewed" means a submitted review whose body has the `<!-- gemini-review-summary -->`
+  marker**, written by a bot. Partial reviews count too, so a review that keeps stopping early
+  doesn't repeat on every push. If the reviews can't be listed, the run reviews anyway.
+- **The PR is reviewed on the first run that reaches the review**, not only on `opened`. A caller
+  that reviews only after its checks pass still gets a review on the first green push.
+- **The label is removed when the run starts**, so adding it again asks for another review.
+  Adding it is limited to people with triage access or higher. Create the label in your repo
+  first (`gh label create gemini-review`).
+- **A label run doesn't wait for the caller's other jobs.** It is a separate run, started by a
+  person who asked for it.
+
+The caller has to trigger on `labeled`, and the decision runs in a small `Decide whether to review`
+job before the review. Put the label trigger in its own workflow when your main CI workflow does
+more than review, so adding a label doesn't re-run CI or cancel a run in progress. For a CI
+workflow that reviews after its checks pass, as `react-app` does:
+
+```yaml
+# .github/workflows/ci.yml: the first review, after the checks pass
+jobs:
+  gemini-review:
+    needs: [build-and-test, e2e]
+    uses: Iron-Sheepdog/devops-workflows/.github/workflows/gemini-review.yml@v2
+    with:
+      review_once: true
+```
+
+```yaml
+# .github/workflows/gemini-rereview.yml: a review whenever someone adds the label
+name: Gemini Re-review
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  id-token: write
+
+jobs:
+  gemini-review:
+    if: github.event.label.name == 'gemini-review' && github.event.pull_request.head.repo.full_name == github.repository
+    uses: Iron-Sheepdog/devops-workflows/.github/workflows/gemini-review.yml@v2
+    with:
+      review_once: true
+```
+
+Pass the same `with:` inputs in both callers (`timeout_minutes`, `max_session_turns`,
+`additional_context` and so on), so a label review runs like the first one.
 
 ### Large pull requests
 

@@ -34,8 +34,8 @@ on:
       gemini_cli_version:
         type: string
         description:
-          Gemini CLI version to install. Pinned because `latest` moved to 0.70.0 (2026-11-19), which bumped simple-git to v4; simple-git v4 rejects the `GIT_CONFIG_SYSTEM` variable the CLI sets
-          when cloning extensions, so installing the code-review extension fails. Raise once a fixed release ships.
+          Gemini CLI version to install. Pinned because `latest` moved to 0.70.0 (2026-11-19), which bumped simple-git to v4; simple-git v4 rejects the `GIT_CONFIG_SYSTEM` variable the CLI sets when
+          cloning extensions, so installing the code-review extension fails. Raise once a fixed release ships.
         required: false
         default: '0.69.0'
       max_session_turns:
@@ -48,8 +48,8 @@ on:
       timeout_minutes:
         type: number
         description:
-          Wall-clock minutes before the review job is cancelled. The Gemini step gets two minutes less, so a review that runs long still posts the comments it drafted as a partial review. On a 38-file,
-          7,400-line PR the review job took up to 11 minutes in testing, so the default leaves headroom above that; small PRs finish in a few minutes either way.
+          Wall-clock minutes before the review job is cancelled. The Gemini step gets two minutes less, so a review that runs long still posts the comments it drafted as a partial review. On a
+          38-file, 7,400-line PR the review job took up to 11 minutes in testing, so the default leaves headroom above that; small PRs finish in a few minutes either way.
         required: false
         default: 15
       gcp_project_id:
@@ -75,6 +75,20 @@ on:
           The GCP service account email to impersonate. Resolution order - this input, then the caller's `VERTEX_REVIEW_SA` repository/organization variable (GitHub Free doesn't propagate org
           variables to private repos), then the shared gemini-review service account baked into this workflow.
         required: false
+      review_once:
+        type: boolean
+        description:
+          Review a pull request only until it has a submitted Gemini review, so later pushes don't re-review it. Adding `rerun_label` to the pull request still runs a review. The caller must trigger
+          on `labeled` for that to work (see the README).
+        required: false
+        default: false
+      rerun_label:
+        type: string
+        description:
+          Label that asks for a review when it's added to the pull request, even with `review_once`. The workflow removes it when the run starts, so adding it again asks for another review. Create the
+          label in the caller repo.
+        required: false
+        default: gemini-review
 
 concurrency:
   group: '${{ github.workflow }}-review-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}'
@@ -85,8 +99,79 @@ defaults:
     shell: bash
 
 jobs:
+  # Decides whether this run reviews, for callers that use `review_once` or the
+  # re-review label. It runs only when one of those applies, so callers that use
+  # neither don't pay for an extra runner, and a skipped gate lets the review run.
+  # Without review_once every push re-runs the full review: one internal_app
+  # release PR took 32 reviews over two days.
+  gate:
+    name: Decide whether to review
+    if: inputs.review_once || (github.event.action == 'labeled' && github.event.label.name == inputs.rerun_label)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    outputs:
+      review: ${{ steps.decide.outputs.review }}
+    steps:
+      # Remove the label first, so it can be added again to ask for another
+      # review, even while this one runs. A label that is already gone (removed
+      # by hand, or by a run this one replaced) isn't an error.
+      - name: Remove the re-review label
+        if: github.event.action == 'labeled' && github.event.label.name == inputs.rerun_label
+        continue-on-error: true
+        run: |-
+          encoded=$(jq -rn --arg label "${RERUN_LABEL}" '$label | @uri')
+          gh api -X DELETE "repos/${REPOSITORY}/issues/${PULL_REQUEST_NUMBER}/labels/${encoded}" --silent
+          echo "Removed the ${RERUN_LABEL} label."
+        env:
+          GH_TOKEN: '${{ secrets.GITHUB_TOKEN || github.token }}'
+          REPOSITORY: '${{ github.repository }}'
+          PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
+          RERUN_LABEL: '${{ inputs.rerun_label }}'
+
+      # A submitted review whose body carries the summary marker counts as a
+      # Gemini review, partial ones included: a run that keeps stopping early is
+      # what review_once should keep from repeating on every push. A bot author
+      # keeps a person quoting the marker from counting. When the reviews can't
+      # be listed, the run reviews, since a missing review costs more than an
+      # extra one.
+      - name: Decide
+        id: decide
+        run: |-
+          if [ "${LABEL_REQUESTED}" = 'true' ]; then
+            echo "The ${RERUN_LABEL} label asked for a review."
+            echo 'review=true' >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if ! review_ids=$(gh api --paginate "repos/${REPOSITORY}/pulls/${PULL_REQUEST_NUMBER}/reviews" \
+            --jq '.[] | select(.state != "PENDING" and .user.type == "Bot" and ((.body // "") | contains("<!-- gemini-review-summary -->"))) | .id'); then
+            echo "::warning::Couldn't list the pull request's reviews, so this run reviews it."
+            echo 'review=true' >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [ -n "${review_ids}" ]; then
+            echo "The pull request already has a Gemini review. Add the ${RERUN_LABEL} label to review it again."
+            echo 'review=false' >> "${GITHUB_OUTPUT}"
+          else
+            echo 'The pull request has no Gemini review yet.'
+            echo 'review=true' >> "${GITHUB_OUTPUT}"
+          fi
+        env:
+          GH_TOKEN: '${{ secrets.GITHUB_TOKEN || github.token }}'
+          REPOSITORY: '${{ github.repository }}'
+          PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
+          RERUN_LABEL: '${{ inputs.rerun_label }}'
+          LABEL_REQUESTED: "${{ github.event.action == 'labeled' && github.event.label.name == inputs.rerun_label }}"
+
   gemini-review:
     name: Gemini Code Review
+    needs: gate
+    # !cancelled() lets this job run when the gate was skipped, which a needs
+    # dependency otherwise turns into a skip.
+    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || needs.gate.outputs.review == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
