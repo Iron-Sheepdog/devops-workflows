@@ -96,10 +96,6 @@ on:
         required: false
         default: true
 
-concurrency:
-  group: '${{ github.workflow }}-review-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}'
-  cancel-in-progress: true
-
 defaults:
   run:
     shell: bash
@@ -178,6 +174,15 @@ jobs:
     # !cancelled() lets this job run when the gate was skipped, which a needs
     # dependency otherwise turns into a skip.
     if: ${{ !cancelled() && (needs.gate.result == 'skipped' || needs.gate.outputs.review == 'true') }}
+    # On the review job, not the workflow, so a run whose gate skips the review
+    # doesn't cancel a review in progress (a push during a label re-review would
+    # otherwise drop it, since the label is already gone). The group leaves out
+    # the caller's workflow name, so a label re-review in its own workflow and
+    # the main CI's review share it: GitHub allows one pending review per user on
+    # a pull request, so two reviews at once would delete each other's drafts.
+    concurrency:
+      group: 'gemini-review-${{ github.event.pull_request.number || github.event.issue.number }}'
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
