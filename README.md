@@ -85,6 +85,7 @@ For Dependabot, use `github.actor != 'dependabot[bot]'`. Both conditions can be 
 | `gcp_service_account`            | _(empty)_           | Overrides the service account to impersonate. Falls back to the caller's `VERTEX_REVIEW_SA` repository/organization variable if omitted.                                                                                                                     |
 | `review_once`                    | `false`             | Review a pull request only until it has a submitted Gemini review; later pushes skip it. Adding `rerun_label` still runs a review. See [Reviewing once, re-reviewing on request](#reviewing-once-re-reviewing-on-request).                                   |
 | `rerun_label`                    | `gemini-review`     | Label that asks for a review when added to the pull request. The workflow removes it when the run starts, so it can be added again.                                                                                                                          |
+| `hide_previous_reviews`          | `true`              | After a review is submitted, hide the earlier Gemini review summaries on the PR as outdated, so only the newest shows expanded. Inline threads stay as they are.                                                                                             |
 
 Pass them via `with:` in the calling job:
 
@@ -140,7 +141,10 @@ pushes converge on "done" instead of resurfacing an endless stream of new nits:
   raised in the summary, pointing at the file and line, rather than as a new thread.
 - **Summary marker** — each review summary starts with a `<!-- gemini-review-summary -->` marker
   line. Each round still posts a new summary: the MCP server can't edit an earlier one, and asking
-  the model to try sent it looking for tools it doesn't have.
+  the model to try sent it looking for tools it doesn't have. Instead, the last step of the job
+  hides every earlier summary as _outdated_ (GitHub's `minimizeComment`), so only the newest one
+  shows expanded. Hidden summaries can be expanded or unhidden from the PR page, and their inline
+  threads aren't touched. Set `hide_previous_reviews: false` to keep them all expanded.
 - **Severity floor for inline threads** — only `MEDIUM` and above get inline review threads; `LOW`
   observations are folded into the summary as a bullet list instead of opening a new thread.
 - **Convergence rule** — if the diff since the last review only addresses prior feedback and all

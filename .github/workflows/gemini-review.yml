@@ -89,6 +89,12 @@ on:
           label in the caller repo.
         required: false
         default: gemini-review
+      hide_previous_reviews:
+        type: boolean
+        description:
+          After a review is submitted, hide the earlier Gemini review summaries on the pull request as outdated, so only the latest one shows expanded. Their inline threads stay as they are.
+        required: false
+        default: true
 
 concurrency:
   group: '${{ github.workflow }}-review-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}'
@@ -620,3 +626,43 @@ jobs:
           REPOSITORY: '${{ github.repository }}'
           PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
           RUN_URL: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+
+      # Each round posts a new summary, and the MCP server can't edit an earlier
+      # one, so a PR reviewed several times showed every old summary expanded in
+      # its conversation. Hide all but the newest as outdated. It runs whether or
+      # not this run's review finished: the newest summary is kept either way, so
+      # a run that posted nothing hides nothing new. Hiding is reversible from the
+      # pull request page, and a failure here shouldn't fail the review.
+      - name: Hide earlier review summaries
+        if: ${{ !cancelled() && inputs.hide_previous_reviews }}
+        continue-on-error: true
+        run: |-
+          reviews_query='query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+            repository(owner: $owner, name: $name) {
+              pullRequest(number: $number) {
+                reviews(first: 100, after: $endCursor) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes { id state isMinimized submittedAt body author { __typename } }
+                }
+              }
+            }
+          }'
+          # Same test as the gate's: a submitted review from a bot that carries
+          # the summary marker. One id per line, newest first.
+          review_ids=$(gh api graphql --paginate -f query="${reviews_query}" -f owner="${REPOSITORY%%/*}" -f name="${REPOSITORY#*/}" -F number="${PULL_REQUEST_NUMBER}" \
+            --jq '.data.repository.pullRequest.reviews.nodes[]
+              | select(.state != "PENDING" and .author.__typename == "Bot" and ((.body // "") | contains("<!-- gemini-review-summary -->")))
+              | "\(.submittedAt)\t\(.isMinimized)\t\(.id)"' | sort -r)
+
+          hidden=0
+          while IFS=$'\t' read -r _ is_minimized review_id; do
+            [ "${is_minimized}" = 'false' ] || continue
+            gh api graphql -f query='mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) { clientMutationId } }' \
+              -f id="${review_id}" --silent
+            hidden=$(( hidden + 1 ))
+          done < <(printf '%s\n' "${review_ids}" | awk 'NF && NR > 1')
+          echo "Hid ${hidden} earlier review summary(ies) as outdated."
+        env:
+          GH_TOKEN: '${{ secrets.GITHUB_TOKEN || github.token }}'
+          REPOSITORY: '${{ github.repository }}'
+          PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
