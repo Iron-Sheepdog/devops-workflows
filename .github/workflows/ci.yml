@@ -4,31 +4,42 @@ name: CI
 # against this repository on every PR, and serves as a live self-test of all three
 # workflows. Uses the local copy on the PR branch (`./`) so changes are validated
 # before they're released.
+#
+# The Gemini review runs with review_once: a PR is reviewed once, and again each
+# time someone adds the `gemini-review` label. That's what the `labeled` type is
+# for; the other jobs skip it, since adding a label changes nothing they check.
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened]
+    types: [opened, edited, synchronize, reopened, labeled]
 
 permissions:
   contents: read
 
 jobs:
   pr-title-lint:
+    if: github.event.action != 'labeled'
     uses: ./.github/workflows/pr-title-lint.yml
 
   security:
     # Only the title changes on an 'edited' event; the diff being scanned is
     # unchanged, so skip re-running the code-scanning jobs on that event.
-    if: github.event.action != 'edited'
+    if: github.event.action != 'edited' && github.event.action != 'labeled'
     uses: ./.github/workflows/security-scans.yml
 
   gemini-review:
     # Fork PRs can't mint the WIF OIDC token (no id-token access), so the
     # reusable workflow would fail to authenticate rather than just skip.
-    # Also skip on 'edited' - only the title changes, not the diff being reviewed.
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.action != 'edited'
+    # Also skip on 'edited' - only the title changes, not the diff being reviewed -
+    # and on any label other than the re-review one.
+    if: |
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.action != 'edited' &&
+      (github.event.action != 'labeled' || github.event.label.name == 'gemini-review')
     permissions:
       contents: read
       issues: write
       pull-requests: write
       id-token: write
     uses: ./.github/workflows/gemini-review.yml
+    with:
+      review_once: true
