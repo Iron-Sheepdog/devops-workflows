@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.8](https://github.com/Iron-Sheepdog/devops-workflows/compare/v2.2.7...v2.2.8) (2026-12-04)
+
+
+### Continuous Integration
+
+* **gemini-review:** review once, re-review on a label, hide earlier summaries ([#53](https://github.com/Iron-Sheepdog/devops-workflows/issues/53)) ([28d3f2d](https://github.com/Iron-Sheepdog/devops-workflows/commit/28d3f2dcf1d077de6ffabc792424d141ad5ed32e))
+
 ## [2.2.7](https://github.com/Iron-Sheepdog/devops-workflows/compare/v2.2.6...v2.2.7) (2026-12-02)
 
 
