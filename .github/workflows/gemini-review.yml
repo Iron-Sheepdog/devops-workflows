@@ -95,6 +95,13 @@ on:
           After a review is submitted, hide the earlier Gemini review summaries on the pull request as outdated, so only the latest one shows expanded. Their inline threads stay as they are.
         required: false
         default: true
+      fail_on_quota_error:
+        type: boolean
+        description:
+          Fail the review job when Gemini CLI stops on a Vertex AI quota error (429 RESOURCE_EXHAUSTED). By default the job passes with a warning instead, because a red review made developers re-run
+          the whole CI workflow into the same exhausted quota.
+        required: false
+        default: false
 
 defaults:
   run:
@@ -528,9 +535,20 @@ jobs:
           denyMessage = "This tool isn't available in the pull request review job."
           GEMINI_POLICY_EOF
 
+      # The last step reads gemini-artifacts/stderr.log to tell a quota error
+      # from other failures. The action writes it only once Gemini CLI has run,
+      # so remove any copy the pull request commits, which could otherwise make
+      # an earlier failure (an install or auth error) pass as a quota error.
+      - name: Clear Gemini CLI logs from the checkout
+        run: rm -rf gemini-artifacts
+
+      # Continues on error so the steps after it decide the job's result: the
+      # partial review still posts, and the last step fails the job unless the
+      # run stopped on a Vertex AI quota error.
       - name: Run Gemini pull request review
         uses: google-github-actions/run-gemini-cli@v0 # ratchet:exclude
         id: gemini_pr_review
+        continue-on-error: true
         timeout-minutes: ${{ fromJSON(steps.prepare.outputs.gemini_timeout_minutes) }}
         env:
           GEMINI_CLI_TRUST_WORKSPACE: 'true'
@@ -607,9 +625,11 @@ jobs:
       # The code-review extension adds inline comments to a pending review and
       # submits it only at the end, so a run that stops early (for example with
       # FatalTurnLimitedError) used to leave every drafted comment unpublished.
-      # Submit what it drafted, marked as partial. The job still fails.
+      # Submit what it drafted, marked as partial. The job still fails, unless
+      # the run stopped on a quota error (see the last step). The Gemini step
+      # continues on error, so failure() is false here; its outcome isn't.
       - name: Submit partial review
-        if: failure() && steps.gemini_pr_review.outcome == 'failure'
+        if: ${{ !cancelled() && steps.gemini_pr_review.outcome == 'failure' }}
         run: |-
           reviews_path="repos/${REPOSITORY}/pulls/${PULL_REQUEST_NUMBER}/reviews"
 
@@ -684,3 +704,50 @@ jobs:
           GH_TOKEN: '${{ secrets.GITHUB_TOKEN || github.token }}'
           REPOSITORY: '${{ github.repository }}'
           PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
+
+      # Decides the job's result now that the Gemini step continues on error.
+      # A Vertex AI quota error (429 RESOURCE_EXHAUSTED on the per-minute token
+      # quota) passes with a warning: the review is optional, and a red review
+      # made developers click "Re-run all jobs", re-running the caller's whole
+      # CI (about 75 minutes in react-app) into the same exhausted quota. Over
+      # Dec 4-10, 2026, 11 react-app re-runs (1,320 runner minutes) were for
+      # this alone, and 10 of their 17 attempts hit the quota again. Any other
+      # failure, including the turn limit and the step timeout, still fails the
+      # job. The quota check reads only the last 50 lines of the action's error
+      # output and stderr log, where the error that stopped the run is printed,
+      # so a 429 that a retry got past earlier in the run doesn't count.
+      - name: Fail the job unless the review hit the quota
+        if: ${{ !cancelled() && steps.gemini_pr_review.outcome == 'failure' }}
+        run: |-
+          quota_pattern='RESOURCE_EXHAUSTED|Quota exceeded|QuotaError|status 429|"code": ?429'
+          quota_error=false
+          # Here-strings, not pipes: with pipefail, grep -q exiting early can
+          # fail the pipeline.
+          error_tail=$(tail -n 50 <<< "${GEMINI_ERROR}")
+          stderr_tail=''
+          if [ -f gemini-artifacts/stderr.log ]; then
+            stderr_tail=$(tail -n 50 gemini-artifacts/stderr.log)
+          fi
+          if grep -qE "${quota_pattern}" <<< "${error_tail}" || grep -qE "${quota_pattern}" <<< "${stderr_tail}"; then
+            quota_error=true
+          fi
+
+          if [ "${quota_error}" = 'true' ] && [ "${FAIL_ON_QUOTA_ERROR}" != 'true' ]; then
+            echo "::warning title=Gemini review hit the Vertex AI quota::The review stopped on a quota error (429), so it didn't finish. Comments it had drafted were posted as a partial review. This doesn't fail CI: don't re-run the workflow for it. To retry later, add the ${RERUN_LABEL} label if this repository uses it, or push a new commit."
+            {
+              echo '### ⚠️ Gemini review hit the Vertex AI quota'
+              echo "The review stopped on a quota error (429) and didn't finish. It doesn't fail CI, so there's no need to re-run the workflow. To retry later, add the \`${RERUN_LABEL}\` label if this repository uses it, or push a new commit."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          if [ "${quota_error}" = 'true' ]; then
+            echo '::error::The Gemini review stopped on a Vertex AI quota error, and fail_on_quota_error is set.'
+          else
+            echo '::error::The Gemini review failed. See the "Run Gemini pull request review" step for the error.'
+          fi
+          exit 1
+        env:
+          GEMINI_ERROR: '${{ steps.gemini_pr_review.outputs.error }}'
+          FAIL_ON_QUOTA_ERROR: '${{ inputs.fail_on_quota_error }}'
+          RERUN_LABEL: '${{ inputs.rerun_label }}'
