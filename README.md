@@ -127,7 +127,7 @@ Full-history scanning keeps its own value, since newer Gitleaks releases ship ru
 1. A pull request is opened or updated in your repository.
 2. Your workflow calls the reusable `gemini-review.yml` workflow in this repo. Authentication is handled transparently via Workload Identity Federation — nothing to configure on the caller side beyond the `id-token: write` permission.
 3. The workflow checks out the code, saves the PR's description, existing review threads and diff, and runs the official [`google-github-actions/run-gemini-cli`](https://github.com/google-github-actions/run-gemini-cli) action with a prompt that includes them. The model uses the `code-review-commons` skill from the [`code-review` extension](https://github.com/gemini-cli-extensions/code-review) to review security, performance, reliability, maintainability, and functionality, and posts through the GitHub MCP server. See [Large pull requests](#large-pull-requests) for why the workflow builds its own prompt instead of running the extension's `/pr-code-review` command.
-4. Findings are posted back to the pull request as inline review comments plus a summary, with severity levels (Critical → Low).
+4. Findings are posted back to the pull request as inline review comments plus a summary, with severity levels (Critical → Low). The workflow ends each summary with a small "Reviewed with `<model>`" line, so every review says which model wrote it.
 5. When a pull request has no issues worth raising as inline comments, the review summary ends with a final `LGTM :+1:` line as a sign-off. This is steered via the review prompt (the review is always submitted as a `COMMENT`-type review, so this is a tidy comment rather than a GitHub "Approved" status), and is layered on top of any `additional_context` you pass.
 
 ### Converging across review rounds
@@ -237,7 +237,9 @@ jobs:
   cheaper model. With it, only label re-reviews run, and they use the cheaper model.
 - **A different base model also has its own Vertex AI per-minute quota**, so re-reviews no longer
   compete with first reviews for the `gemini_model` quota.
-- **The model each run used** is in the job's step summary (`Decide whether to review`).
+- **Each review says which model wrote it.** The workflow appends "Reviewed with `<model>`, the
+  follow-up model for re-reviews" to the summary on the pull request (and the gate's step summary
+  records it too).
 - **Check the model's lifecycle before you pick one.** Flash models retire on a fixed date
   ([model versions](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/model-versions));
   a retired model fails every re-review.

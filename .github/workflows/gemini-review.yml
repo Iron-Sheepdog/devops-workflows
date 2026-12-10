@@ -409,6 +409,10 @@ jobs:
           # skipped.
           echo "gemini_timeout_minutes=$(( TIMEOUT_MINUTES > 3 ? TIMEOUT_MINUTES - 2 : TIMEOUT_MINUTES ))" >> "${GITHUB_OUTPUT}"
 
+          # A review summary submitted after this time is this run's. The
+          # model-note step uses it to find the summary to label.
+          echo "review_started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
+
           # The prompt replaces the code-review extension's /pr-code-review
           # command, which fetches the diff with a tool call and so can't take
           # it inline. The extension stays installed for its code-review-commons
@@ -667,6 +671,50 @@ jobs:
           REPOSITORY: '${{ github.repository }}'
           PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
           RUN_URL: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+
+      # Say on the pull request which model wrote the review. With
+      # followup_gemini_model, re-reviews use a cheaper model than the first
+      # review, so a reader needs to know which one they're reading. The line is
+      # appended by the workflow, not asked of the model, so it's always there
+      # and always right: it goes on this run's summary (the newest bot review
+      # with the summary marker submitted after the review started), partial
+      # summaries included. A hidden marker keeps a re-run from adding it twice,
+      # and a failure here shouldn't fail the review.
+      - name: Note the model in the review summary
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |-
+          reviews_path="repos/${REPOSITORY}/pulls/${PULL_REQUEST_NUMBER}/reviews"
+          review_id=$(gh api --paginate "${reviews_path}?per_page=100" \
+            --jq '.[] | select(.state != "PENDING" and .user.type == "Bot" and ((.body // "") | contains("<!-- gemini-review-summary -->")) and (.submitted_at // "") >= env.STARTED_AT) | "\(.submitted_at)\t\(.id)"' \
+            | sort -r | awk -F '\t' 'NR == 1 { print $2 }')
+          if [ -z "${review_id}" ]; then
+            echo "This run submitted no review summary, so there's no model to note."
+            exit 0
+          fi
+
+          body=$(gh api "${reviews_path}/${review_id}" --jq '.body // ""')
+          if grep -qF '<!-- gemini-review-model -->' <<< "${body}"; then
+            echo "Review ${review_id} already names its model."
+            exit 0
+          fi
+
+          if [ -n "${FOLLOWUP_GEMINI_MODEL}" ] && [ "${MODEL}" = "${FOLLOWUP_GEMINI_MODEL}" ] && [ "${MODEL}" != "${GEMINI_MODEL}" ]; then
+            note="Reviewed with \`${MODEL}\`, the follow-up model for re-reviews. First reviews use \`${GEMINI_MODEL}\`."
+          else
+            note="Reviewed with \`${MODEL}\`."
+          fi
+          new_body=$(printf '%s\n\n<!-- gemini-review-model -->\n<sub>%s</sub>\n' "${body}" "${note}")
+          gh api -X PUT "${reviews_path}/${review_id}" -f body="${new_body}" --silent
+          echo "Noted the model on review ${review_id}: ${note}"
+        env:
+          GH_TOKEN: '${{ secrets.GITHUB_TOKEN || github.token }}'
+          REPOSITORY: '${{ github.repository }}'
+          PULL_REQUEST_NUMBER: '${{ github.event.pull_request.number || github.event.issue.number }}'
+          STARTED_AT: '${{ steps.prepare.outputs.review_started_at }}'
+          MODEL: '${{ needs.gate.outputs.model || inputs.gemini_model }}'
+          GEMINI_MODEL: '${{ inputs.gemini_model }}'
+          FOLLOWUP_GEMINI_MODEL: '${{ inputs.followup_gemini_model }}'
 
       # Each round posts a new summary, and the MCP server can't edit an earlier
       # one, so a PR reviewed several times showed every old summary expanded in
