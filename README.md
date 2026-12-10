@@ -73,7 +73,7 @@ For Dependabot, use `github.actor != 'dependabot[bot]'`. Both conditions can be 
 | Input                            | Default             | Description                                                                                                                                                                                                                                                  |
 | -------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `additional_context`             | _(empty)_           | Extra instructions for the review (e.g. `"Focus on security vulnerabilities"`).                                                                                                                                                                              |
-| `gemini_model`                   | `gemini-4-neon`     | Gemini model used for the review.                                                                                                                                                                                                                            |
+| `gemini_model`                   | `gemini-4-argon`    | Gemini model used for the review.                                                                                                                                                                                                                            |
 | `upload_artifacts`               | `false`             | Upload the Gemini CLI's `stdout.log`, `stderr.log`, and `telemetry.log` as a workflow artifact (`gemini-output`) for diagnostics.                                                                                                                            |
 | `gemini_debug`                   | `false`             | Enable Gemini CLI debug logging and stream responses to the job log. May expose sensitive content; turn on only when diagnosing issues.                                                                                                                      |
 | `gemini_cli_version`             | `0.69.0`            | Gemini CLI version to install. Pinned because 0.70.0 fails to install the code-review extension (`Use of "GIT_CONFIG_SYSTEM" is not permitted without enabling allowUnsafeConfigPaths`, from its simple-git v4 upgrade). Set `latest` to opt out of the pin. |
@@ -86,6 +86,7 @@ For Dependabot, use `github.actor != 'dependabot[bot]'`. Both conditions can be 
 | `review_once`                    | `false`             | Review a pull request only until it has a submitted Gemini review; later pushes skip it. Adding `rerun_label` still runs a review. See [Reviewing once, re-reviewing on request](#reviewing-once-re-reviewing-on-request).                                   |
 | `rerun_label`                    | `gemini-review`     | Label that asks for a review when added to the pull request. The workflow removes it when the run starts, so it can be added again.                                                                                                                          |
 | `hide_previous_reviews`          | `true`              | After a review is submitted, hide the earlier Gemini review summaries on the PR as outdated, so only the newest shows expanded. Inline threads stay as they are.                                                                                             |
+| `fail_on_quota_error`            | `false`             | Fail the review job when Gemini CLI stops on a Vertex AI quota error (`429 RESOURCE_EXHAUSTED`). By default the job passes with a warning. See [Vertex AI quota errors](#vertex-ai-quota-errors).                                                            |
 
 Pass them via `with:` in the calling job:
 
@@ -255,12 +256,27 @@ calls that could not work in this job. The workflow now prevents that:
   submitted at the end. If the run still stops early, whether at the turn limit or two minutes
   before `timeout_minutes`, a final step submits the pending review with a summary marked
   _partial_ that links to the run. The job still fails, so the incomplete review is visible in the
-  checks. A run that is cancelled instead (by a newer push, the job timeout or a lost runner)
-  leaves its pending review behind, so the next run deletes that pending review before it starts
-  the review.
+  checks, unless the run stopped on a [quota error](#vertex-ai-quota-errors). A run that is
+  cancelled instead (by a newer push, the job timeout or a lost runner) leaves its pending review
+  behind, so the next run deletes that pending review before it starts the review.
 
 To see where a review spends its turns, set `upload_artifacts: true` and read `telemetry.log` in the
 `gemini-output` artifact.
+
+### Vertex AI quota errors
+
+When several reviews run at once they can exhaust the Vertex AI per-minute token quota for the
+model. Gemini CLI retries a `429 RESOURCE_EXHAUSTED` up to 10 times with backoff, and if every
+attempt fails the review stops. By default the job then **passes with a warning** ("Gemini review
+hit the Vertex AI quota") instead of failing, and any comments it had drafted are posted as a
+partial review. The review is optional, and a red review job made developers click "Re-run all
+jobs", which re-ran the caller's whole CI into the same exhausted quota: in react-app over
+Dec 4–10, 2026, 11 such re-runs cost 1,320 runner minutes, and 10 of their 17 attempts hit the
+quota again.
+
+To retry a review that hit the quota, add the `rerun_label` label (with `review_once`) or push a
+new commit. Any other failure, such as the turn limit or the step timeout, still fails the job.
+Set `fail_on_quota_error: true` to fail on quota errors too.
 
 ## 🔀 Picking it apart (standalone workflows)
 
