@@ -21,13 +21,18 @@ on:
         description: Gemini model to use for the review.
         required: false
         default: gemini-4-neon
+      use_followup_model:
+        type: boolean
+        description:
+          Review with `followup_gemini_model` every time after a pull request's first review, whether a push or the `rerun_label` label asks for it. The first review still uses `gemini_model`. Off by
+          default, so every review uses `gemini_model`.
+        required: false
+        default: false
       followup_gemini_model:
         type: string
-        description:
-          Cheaper Gemini model for every review after a pull request's first, whether a push or the `rerun_label` label asks for it. The first review still uses `gemini_model`. Empty (the default)
-          uses `gemini_model` for every review.
+        description: Cheaper Gemini model for re-reviews. Used only when `use_followup_model` is true. `gemini-3.8-flash` is GA on Vertex AI's global endpoint, with retirement on Sep 2, 2027 or later.
         required: false
-        default: ''
+        default: gemini-3.8-flash
       upload_artifacts:
         type: boolean
         description: Upload the Gemini CLI's stdout/stderr/telemetry logs as a workflow artifact for diagnostics.
@@ -109,14 +114,14 @@ defaults:
 
 jobs:
   # Decides whether this run reviews, and with which model, for callers that use
-  # `review_once`, `followup_gemini_model` or the re-review label. It runs only
+  # `review_once`, `use_followup_model` or the re-review label. It runs only
   # when one of those applies, so callers that use none don't pay for an extra
   # runner, and a skipped gate lets the review run with `gemini_model`.
   # Without review_once every push re-runs the full review: one internal_app
   # release PR took 32 reviews over two days.
   gate:
     name: Decide whether to review
-    if: inputs.review_once || inputs.followup_gemini_model != '' || (github.event.action == 'labeled' && github.event.label.name == inputs.rerun_label)
+    if: inputs.review_once || inputs.use_followup_model || (github.event.action == 'labeled' && github.event.label.name == inputs.rerun_label)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -148,8 +153,8 @@ jobs:
       # be listed, the run reviews with `gemini_model`, since a missing or
       # weaker review costs more than an extra full one.
       #
-      # The model: `followup_gemini_model` when it's set and the pull request
-      # already has a Gemini review, so re-reviews (from a push or the label)
+      # The model: `followup_gemini_model` when `use_followup_model` is on and
+      # the pull request already has a Gemini review, so re-reviews (from a push or the label)
       # cost less; `gemini_model` otherwise, including the first review.
       - name: Decide
         id: decide
@@ -181,7 +186,7 @@ jobs:
           fi
 
           model="${GEMINI_MODEL}"
-          if [ -n "${FOLLOWUP_GEMINI_MODEL}" ] && [ "${has_review}" = 'true' ]; then
+          if [ "${USE_FOLLOWUP_MODEL}" = 'true' ] && [ -n "${FOLLOWUP_GEMINI_MODEL}" ] && [ "${has_review}" = 'true' ]; then
             model="${FOLLOWUP_GEMINI_MODEL}"
           fi
           if [ "${review}" = 'true' ]; then
@@ -201,6 +206,7 @@ jobs:
           EVENT_ACTION: '${{ github.event.action }}'
           REVIEW_ONCE: '${{ inputs.review_once }}'
           GEMINI_MODEL: '${{ inputs.gemini_model }}'
+          USE_FOLLOWUP_MODEL: '${{ inputs.use_followup_model }}'
           FOLLOWUP_GEMINI_MODEL: '${{ inputs.followup_gemini_model }}'
 
   gemini-review:
@@ -572,7 +578,7 @@ jobs:
           gcp_workload_identity_provider:
             "${{ inputs.gcp_workload_identity_provider || vars.VERTEX_WIF_PROVIDER || 'projects/1094991255833/locations/global/workloadIdentityPools/github-actions-shared/providers/github' }}"
           gcp_service_account: "${{ inputs.gcp_service_account || vars.VERTEX_REVIEW_SA || 'gemini-review@iron-sheepdog-dev.iam.gserviceaccount.com' }}"
-          # The gate's choice when it ran (see followup_gemini_model), else gemini_model.
+          # The gate's choice when it ran (see use_followup_model), else gemini_model.
           gemini_model: '${{ needs.gate.outputs.model || inputs.gemini_model }}'
           gemini_cli_version: '${{ inputs.gemini_cli_version }}'
           gemini_debug: '${{ inputs.gemini_debug }}'
@@ -673,7 +679,7 @@ jobs:
           RUN_URL: '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
 
       # Say on the pull request which model wrote the review. With
-      # followup_gemini_model, re-reviews use a cheaper model than the first
+      # use_followup_model, re-reviews use a cheaper model than the first
       # review, so a reader needs to know which one they're reading. The line is
       # appended by the workflow, not asked of the model, so it's always there
       # and always right: it goes on this run's summary (the newest bot review
@@ -699,7 +705,7 @@ jobs:
             exit 0
           fi
 
-          if [ -n "${FOLLOWUP_GEMINI_MODEL}" ] && [ "${MODEL}" = "${FOLLOWUP_GEMINI_MODEL}" ] && [ "${MODEL}" != "${GEMINI_MODEL}" ]; then
+          if [ "${USE_FOLLOWUP_MODEL}" = 'true' ] && [ "${MODEL}" = "${FOLLOWUP_GEMINI_MODEL}" ] && [ "${MODEL}" != "${GEMINI_MODEL}" ]; then
             note="Reviewed with \`${MODEL}\`, the follow-up model for re-reviews. First reviews use \`${GEMINI_MODEL}\`."
           else
             note="Reviewed with \`${MODEL}\`."
@@ -714,6 +720,7 @@ jobs:
           STARTED_AT: '${{ steps.prepare.outputs.review_started_at }}'
           MODEL: '${{ needs.gate.outputs.model || inputs.gemini_model }}'
           GEMINI_MODEL: '${{ inputs.gemini_model }}'
+          USE_FOLLOWUP_MODEL: '${{ inputs.use_followup_model }}'
           FOLLOWUP_GEMINI_MODEL: '${{ inputs.followup_gemini_model }}'
 
       # Each round posts a new summary, and the MCP server can't edit an earlier
