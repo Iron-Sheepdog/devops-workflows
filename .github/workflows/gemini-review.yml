@@ -21,6 +21,13 @@ on:
         description: Gemini model to use for the review.
         required: false
         default: gemini-4-neon
+      followup_gemini_model:
+        type: string
+        description:
+          Cheaper Gemini model for every review after a pull request's first, whether a push or the `rerun_label` label asks for it. The first review still uses `gemini_model`. Empty (the default)
+          uses `gemini_model` for every review.
+        required: false
+        default: ''
       upload_artifacts:
         type: boolean
         description: Upload the Gemini CLI's stdout/stderr/telemetry logs as a workflow artifact for diagnostics.
@@ -101,20 +108,22 @@ defaults:
     shell: bash
 
 jobs:
-  # Decides whether this run reviews, for callers that use `review_once` or the
-  # re-review label. It runs only when one of those applies, so callers that use
-  # neither don't pay for an extra runner, and a skipped gate lets the review run.
+  # Decides whether this run reviews, and with which model, for callers that use
+  # `review_once`, `followup_gemini_model` or the re-review label. It runs only
+  # when one of those applies, so callers that use none don't pay for an extra
+  # runner, and a skipped gate lets the review run with `gemini_model`.
   # Without review_once every push re-runs the full review: one internal_app
   # release PR took 32 reviews over two days.
   gate:
     name: Decide whether to review
-    if: inputs.review_once || (github.event.action == 'labeled' && github.event.label.name == inputs.rerun_label)
+    if: inputs.review_once || inputs.followup_gemini_model != '' || (github.event.action == 'labeled' && github.event.label.name == inputs.rerun_label)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       pull-requests: write
     outputs:
       review: ${{ steps.decide.outputs.review }}
+      model: ${{ steps.decide.outputs.model }}
     steps:
       # Remove the label first, so it can be added again to ask for another
       # review, even while this one runs. A label that is already gone (removed
@@ -136,39 +145,53 @@ jobs:
       # Gemini review, partial ones included: a run that keeps stopping early is
       # what review_once should keep from repeating on every push. A bot author
       # keeps a person quoting the marker from counting. When the reviews can't
-      # be listed, the run reviews, since a missing review costs more than an
-      # extra one.
+      # be listed, the run reviews with `gemini_model`, since a missing or
+      # weaker review costs more than an extra full one.
+      #
+      # The model: `followup_gemini_model` when it's set and the pull request
+      # already has a Gemini review, so re-reviews (from a push or the label)
+      # cost less; `gemini_model` otherwise, including the first review.
       - name: Decide
         id: decide
         run: |-
-          if [ "${LABEL_REQUESTED}" = 'true' ]; then
-            echo "The ${RERUN_LABEL} label asked for a review."
-            echo 'review=true' >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
           # A caller that triggers on labeled without filtering the label in its
           # own if: shouldn't review because some other label was added.
-          if [ "${EVENT_ACTION}" = 'labeled' ]; then
+          if [ "${EVENT_ACTION}" = 'labeled' ] && [ "${LABEL_REQUESTED}" != 'true' ]; then
             echo "Another label was added. Only the ${RERUN_LABEL} label asks for a review."
             echo 'review=false' >> "${GITHUB_OUTPUT}"
             exit 0
           fi
 
-          if ! review_ids=$(gh api --paginate "repos/${REPOSITORY}/pulls/${PULL_REQUEST_NUMBER}/reviews?per_page=100" \
+          has_review=unknown
+          if review_ids=$(gh api --paginate "repos/${REPOSITORY}/pulls/${PULL_REQUEST_NUMBER}/reviews?per_page=100" \
             --jq '.[] | select(.state != "PENDING" and .user.type == "Bot" and ((.body // "") | contains("<!-- gemini-review-summary -->"))) | .id'); then
-            echo "::warning::Couldn't list the pull request's reviews, so this run reviews it."
-            echo 'review=true' >> "${GITHUB_OUTPUT}"
-            exit 0
+            if [ -n "${review_ids}" ]; then has_review=true; else has_review=false; fi
+          else
+            echo "::warning::Couldn't list the pull request's reviews, so this run reviews it with ${GEMINI_MODEL}."
           fi
 
-          if [ -n "${review_ids}" ]; then
+          review=true
+          if [ "${LABEL_REQUESTED}" = 'true' ]; then
+            echo "The ${RERUN_LABEL} label asked for a review."
+          elif [ "${REVIEW_ONCE}" = 'true' ] && [ "${has_review}" = 'true' ]; then
             echo "The pull request already has a Gemini review. Add the ${RERUN_LABEL} label to review it again."
-            echo 'review=false' >> "${GITHUB_OUTPUT}"
-          else
+            review=false
+          elif [ "${has_review}" = 'false' ]; then
             echo 'The pull request has no Gemini review yet.'
-            echo 'review=true' >> "${GITHUB_OUTPUT}"
           fi
+
+          model="${GEMINI_MODEL}"
+          if [ -n "${FOLLOWUP_GEMINI_MODEL}" ] && [ "${has_review}" = 'true' ]; then
+            model="${FOLLOWUP_GEMINI_MODEL}"
+          fi
+          if [ "${review}" = 'true' ]; then
+            echo "Reviewing with ${model}."
+            echo "Gemini review model: \`${model}\` (earlier Gemini review on this pull request: ${has_review})." >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          {
+            echo "review=${review}"
+            echo "model=${model}"
+          } >> "${GITHUB_OUTPUT}"
         env:
           GH_TOKEN: '${{ secrets.GITHUB_TOKEN || github.token }}'
           REPOSITORY: '${{ github.repository }}'
@@ -176,6 +199,9 @@ jobs:
           RERUN_LABEL: '${{ inputs.rerun_label }}'
           LABEL_REQUESTED: "${{ github.event.action == 'labeled' && github.event.label.name == inputs.rerun_label }}"
           EVENT_ACTION: '${{ github.event.action }}'
+          REVIEW_ONCE: '${{ inputs.review_once }}'
+          GEMINI_MODEL: '${{ inputs.gemini_model }}'
+          FOLLOWUP_GEMINI_MODEL: '${{ inputs.followup_gemini_model }}'
 
   gemini-review:
     name: Gemini Code Review
@@ -542,7 +568,8 @@ jobs:
           gcp_workload_identity_provider:
             "${{ inputs.gcp_workload_identity_provider || vars.VERTEX_WIF_PROVIDER || 'projects/1094991255833/locations/global/workloadIdentityPools/github-actions-shared/providers/github' }}"
           gcp_service_account: "${{ inputs.gcp_service_account || vars.VERTEX_REVIEW_SA || 'gemini-review@iron-sheepdog-dev.iam.gserviceaccount.com' }}"
-          gemini_model: '${{ inputs.gemini_model }}'
+          # The gate's choice when it ran (see followup_gemini_model), else gemini_model.
+          gemini_model: '${{ needs.gate.outputs.model || inputs.gemini_model }}'
           gemini_cli_version: '${{ inputs.gemini_cli_version }}'
           gemini_debug: '${{ inputs.gemini_debug }}'
           upload_artifacts: '${{ inputs.upload_artifacts }}'

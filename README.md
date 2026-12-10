@@ -74,6 +74,7 @@ For Dependabot, use `github.actor != 'dependabot[bot]'`. Both conditions can be 
 | -------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `additional_context`             | _(empty)_           | Extra instructions for the review (e.g. `"Focus on security vulnerabilities"`).                                                                                                                                                                              |
 | `gemini_model`                   | `gemini-4-neon`     | Gemini model used for the review.                                                                                                                                                                                                                            |
+| `followup_gemini_model`          | _(empty)_           | Cheaper model for every review after a PR's first, from a push or the `rerun_label` label. The first review still uses `gemini_model`. Empty uses `gemini_model` for every review. See [Cheaper re-reviews](#cheaper-re-reviews).                            |
 | `upload_artifacts`               | `false`             | Upload the Gemini CLI's `stdout.log`, `stderr.log`, and `telemetry.log` as a workflow artifact (`gemini-output`) for diagnostics.                                                                                                                            |
 | `gemini_debug`                   | `false`             | Enable Gemini CLI debug logging and stream responses to the job log. May expose sensitive content; turn on only when diagnosing issues.                                                                                                                      |
 | `gemini_cli_version`             | `0.69.0`            | Gemini CLI version to install. Pinned because 0.70.0 fails to install the code-review extension (`Use of "GIT_CONFIG_SYSTEM" is not permitted without enabling allowUnsafeConfigPaths`, from its simple-git v4 upgrade). Set `latest` to opt out of the pin. |
@@ -213,6 +214,33 @@ jobs:
 
 Pass the same `with:` inputs in both callers (`timeout_minutes`, `max_session_turns`,
 `additional_context` and so on), so a label review runs like the first one.
+
+### Cheaper re-reviews
+
+The first review of a pull request finds most of what a review will find; later rounds mostly
+check the fixes. Set `followup_gemini_model` to a cheaper model (a Flash model, for example) and
+every review after the first uses it, whether a push or the `rerun_label` label asks for it. The
+first review, and any run that can't tell whether the PR was reviewed before, uses
+`gemini_model`:
+
+```yaml
+jobs:
+  gemini-review:
+    uses: Iron-Sheepdog/devops-workflows/.github/workflows/gemini-review.yml@v2
+    with:
+      followup_gemini_model: <a cheaper model ID>
+```
+
+- **"Reviewed before" is the same test as `review_once`'s**: a submitted bot review with the summary
+  marker, partial reviews included.
+- **It works with or without `review_once`.** Without it, every push after the first review uses the
+  cheaper model. With it, only label re-reviews run, and they use the cheaper model.
+- **A different base model also has its own Vertex AI per-minute quota**, so re-reviews no longer
+  compete with first reviews for the `gemini_model` quota.
+- **The model each run used** is in the job's step summary (`Decide whether to review`).
+- **Check the model's lifecycle before you pick one.** Flash models retire on a fixed date
+  ([model versions](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/model-versions));
+  a retired model fails every re-review.
 
 ### Large pull requests
 
