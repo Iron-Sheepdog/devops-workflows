@@ -296,7 +296,19 @@ jobs:
           # Outside the checkout: --baseline-commit refuses to run on a working tree with changes.
           results_dir="${RUNNER_TEMP}/semgrep-results"
           mkdir -p "${results_dir}"
-          docker pull --quiet "${SEMGREP_IMAGE}"
+          # Docker Hub's token endpoint has brief outages: a 504 from auth.docker.io failed three
+          # PR checks at once on 2026-12-11. Retry with backoff before calling the scan broken.
+          for attempt in 1 2 3 4; do
+            if docker pull --quiet "${SEMGREP_IMAGE}"; then
+              break
+            fi
+            if [[ "${attempt}" -eq 4 ]]; then
+              echo "::error::Could not pull ${SEMGREP_IMAGE} after ${attempt} attempts."
+              exit 1
+            fi
+            echo "::warning::docker pull failed (attempt ${attempt} of 4); retrying in $((attempt * 15))s."
+            sleep "$((attempt * 15))"
+          done
           # Run as the runner's user so git accepts the checkout's ownership and the results
           # stay readable by the upload step.
           docker run --rm \
