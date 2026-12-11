@@ -25,6 +25,9 @@ jobs:
     # unchanged, so skip re-running the code-scanning jobs on that event.
     if: github.event.action != 'edited' && github.event.action != 'labeled'
     uses: ./.github/workflows/security-scans.yml
+    with:
+      # This repo is workflow YAML, which the default JavaScript rulesets don't read.
+      semgrep_config: 'p/github-actions p/secrets'
 
   gemini-review:
     # Fork PRs can't mint the WIF OIDC token (no id-token access), so the
