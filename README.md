@@ -74,6 +74,8 @@ For Dependabot, use `github.actor != 'dependabot[bot]'`. Both conditions can be 
 | -------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `additional_context`             | _(empty)_           | Extra instructions for the review (e.g. `"Focus on security vulnerabilities"`).                                                                                                                                                                              |
 | `gemini_model`                   | `gemini-4-neon`     | Gemini model used for the review.                                                                                                                                                                                                                            |
+| `use_followup_model`             | `false`             | Review with `followup_gemini_model` every time after a PR's first review, from a push or the `rerun_label` label. The first review still uses `gemini_model`. See [Cheaper re-reviews](#cheaper-re-reviews).                                                 |
+| `followup_gemini_model`          | `gemini-3.8-flash`  | Cheaper model for re-reviews, used only when `use_followup_model` is `true`.                                                                                                                                                                                 |
 | `upload_artifacts`               | `false`             | Upload the Gemini CLI's `stdout.log`, `stderr.log`, and `telemetry.log` as a workflow artifact (`gemini-output`) for diagnostics.                                                                                                                            |
 | `gemini_debug`                   | `false`             | Enable Gemini CLI debug logging and stream responses to the job log. May expose sensitive content; turn on only when diagnosing issues.                                                                                                                      |
 | `gemini_cli_version`             | `0.69.0`            | Gemini CLI version to install. Pinned because 0.70.0 fails to install the code-review extension (`Use of "GIT_CONFIG_SYSTEM" is not permitted without enabling allowUnsafeConfigPaths`, from its simple-git v4 upgrade). Set `latest` to opt out of the pin. |
@@ -166,7 +168,7 @@ jobs:
 1. A pull request is opened or updated in your repository.
 2. Your workflow calls the reusable `gemini-review.yml` workflow in this repo. Authentication is handled transparently via Workload Identity Federation — nothing to configure on the caller side beyond the `id-token: write` permission.
 3. The workflow checks out the code, saves the PR's description, existing review threads and diff, and runs the official [`google-github-actions/run-gemini-cli`](https://github.com/google-github-actions/run-gemini-cli) action with a prompt that includes them. The model uses the `code-review-commons` skill from the [`code-review` extension](https://github.com/gemini-cli-extensions/code-review) to review security, performance, reliability, maintainability, and functionality, and posts through the GitHub MCP server. See [Large pull requests](#large-pull-requests) for why the workflow builds its own prompt instead of running the extension's `/pr-code-review` command.
-4. Findings are posted back to the pull request as inline review comments plus a summary, with severity levels (Critical → Low).
+4. Findings are posted back to the pull request as inline review comments plus a summary, with severity levels (Critical → Low). The workflow ends each summary with a small "Reviewed with `<model>`" line, so every review says which model wrote it.
 5. When a pull request has no issues worth raising as inline comments, the review summary ends with a final `LGTM :+1:` line as a sign-off. This is steered via the review prompt (the review is always submitted as a `COMMENT`-type review, so this is a tidy comment rather than a GitHub "Approved" status), and is layered on top of any `additional_context` you pass.
 
 ### Converging across review rounds
@@ -253,6 +255,37 @@ jobs:
 
 Pass the same `with:` inputs in both callers (`timeout_minutes`, `max_session_turns`,
 `additional_context` and so on), so a label review runs like the first one.
+
+### Cheaper re-reviews
+
+The first review of a pull request finds most of what a review will find; later rounds mostly
+check the fixes. Set `use_followup_model: true` and every review after the first uses
+`followup_gemini_model` (`gemini-3.8-flash` by default), whether a push or the `rerun_label` label
+asks for it. The first review, and any run that can't tell whether the PR was reviewed before, uses
+`gemini_model`:
+
+```yaml
+jobs:
+  gemini-review:
+    uses: Iron-Sheepdog/devops-workflows/.github/workflows/gemini-review.yml@v2
+    with:
+      use_followup_model: true
+      # followup_gemini_model: gemini-3.8-flash  # the default; set it to use another model
+```
+
+- **"Reviewed before" is the same test as `review_once`'s**: a submitted bot review with the summary
+  marker, partial reviews included.
+- **It works with or without `review_once`.** Without it, every push after the first review uses the
+  cheaper model. With it, only label re-reviews run, and they use the cheaper model.
+- **A different base model also has its own Vertex AI per-minute quota**, so re-reviews no longer
+  compete with first reviews for the `gemini_model` quota.
+- **Each review says which model wrote it.** The workflow appends "Reviewed with `<model>`, the
+  follow-up model for re-reviews" to the summary on the pull request (and the gate's step summary
+  records it too).
+- **Check the model's lifecycle before you change it.** `gemini-3.8-flash` is GA on Vertex AI's
+  `global` endpoint and retires on Sep 2, 2027 or later
+  ([model versions](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/model-versions));
+  a retired model fails every re-review, so move the default before then.
 
 ### Large pull requests
 
