@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.0](https://github.com/Iron-Sheepdog/devops-workflows/compare/v2.2.8...v2.3.0) (2026-12-11)
+
+
+### Features
+
+* **security-scans:** add a Semgrep code scan (OS-72) ([#57](https://github.com/Iron-Sheepdog/devops-workflows/issues/57)) ([7bd1666](https://github.com/Iron-Sheepdog/devops-workflows/commit/7bd16664d0bdf8319dc3d19374e3642e8c3d225a))
+
 ## [2.2.8](https://github.com/Iron-Sheepdog/devops-workflows/compare/v2.2.7...v2.2.8) (2026-12-04)
 
 
