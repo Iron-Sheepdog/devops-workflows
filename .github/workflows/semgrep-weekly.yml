@@ -1,0 +1,21 @@
+name: Semgrep weekly scan
+
+# Scans the whole default branch with Semgrep every Monday, and on demand from the Actions
+# tab. These runs are the SOC 2 Input Validation evidence (OS-72). Pull requests already
+# get Semgrep, for the findings they add, through the security job in ci.yml.
+on:
+  schedule:
+    - cron: '0 9 * * 1' # Mondays 09:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep:
+    uses: ./.github/workflows/security-scans.yml
+    with:
+      run_gitleaks: false
+      run_trivy: false
+      # This repo is workflow YAML, which the default JavaScript rulesets don't read.
+      semgrep_config: 'p/github-actions p/secrets'

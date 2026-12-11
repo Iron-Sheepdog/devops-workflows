@@ -1,10 +1,12 @@
 name: Deterministic Security Scans (Reusable)
 
-# Reusable workflow: call this from another repo/workflow via `uses:`. It runs two
+# Reusable workflow: call this from another repo/workflow via `uses:`. It runs three
 # deterministic security baselines in parallel against the caller's checked-out code:
 #
 #   * Gitleaks — scans git history for hardcoded secrets (API keys, tokens).
 #   * Trivy    — scans the filesystem (dependency manifests, etc.) for known CVEs.
+#   * Semgrep  — scans our own source code for injection, input-validation and other
+#                insecure-code patterns (static analysis, community rules).
 #
 # These complement the non-deterministic Gemini review (gemini-review.yml): hard,
 # repeatable checks for problems LLMs are unreliable at (exact secret/CVE matching).
@@ -21,6 +23,15 @@ name: Deterministic Security Scans (Reusable)
 #     the default for every non-PR event and is available on PRs via `gitleaks_full_history`.
 #   * The Trivy action is pinned to a full commit SHA — trivy-action has been the target
 #     of supply-chain attacks via mutable tags, so `@master`/`@vX` are unsafe.
+#   * Semgrep runs the free Community Edition CLI from its official image, pinned by digest
+#     for the same reason. No Semgrep account, no token, no paid (Pro) rules. Results can't
+#     go to GitHub code scanning (SARIF upload needs paid GitHub Code Security on private
+#     repos), so they are kept as a `semgrep-results` artifact (SARIF + JSON) and summarized
+#     on the job summary page.
+#   * On a pull_request event Semgrep reports only the findings the PR introduces
+#     (`--baseline-commit` at the merge base), the same reasoning as Gitleaks above: a PR
+#     shouldn't surface findings it didn't add. Every non-PR event (schedule, push,
+#     workflow_dispatch) scans the whole repo, which is what the weekly evidence run uses.
 on:
   workflow_call:
     inputs:
@@ -66,6 +77,28 @@ on:
         description: Run the Trivy dependency CVE-scan job.
         required: false
         default: true
+      run_semgrep:
+        type: boolean
+        description: Run the Semgrep code-scan job.
+        required: false
+        default: true
+      semgrep_config:
+        type: string
+        description: >-
+          Space-separated Semgrep rulesets (registry names like `p/python` or paths to rule files in the caller's repo). The default covers JavaScript, TypeScript, React and Node.js.
+        required: false
+        default: 'p/javascript p/typescript p/react p/nodejsscan p/secrets'
+      semgrep_exit_code:
+        type: string
+        description: 'Exit code when Semgrep finds issues. "0" = report-only (default), "1" = fail the build.'
+        required: false
+        default: '0'
+      semgrep_full_scan:
+        type: boolean
+        description: >-
+          Report every finding in the repo even on a pull_request event. Off by default: PRs report only the findings they introduce. Non-PR events always scan the whole repo regardless of this input.
+        required: false
+        default: false
 
 concurrency:
   group: '${{ github.workflow }}-security-${{ github.event.pull_request.number || github.ref }}'
@@ -77,6 +110,8 @@ defaults:
 
 env:
   GITLEAKS_VERSION: '8.30.1'
+  # Semgrep CE 1.188.0, pinned by the digest of its multi-arch image.
+  SEMGREP_IMAGE: 'semgrep/semgrep:1.188.0@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8'
 
 jobs:
   gitleaks:
@@ -183,3 +218,169 @@ jobs:
           severity: '${{ inputs.severity }}'
           exit-code: '${{ inputs.trivy_exit_code }}'
           ignore-unfixed: true # Don't fail on CVEs that have no fixed version available yet.
+
+  semgrep:
+    name: Code Scan (Semgrep)
+    if: ${{ inputs.run_semgrep }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # ratchet:actions/checkout@v6
+        with:
+          # Full history: on PRs, --baseline-commit needs the merge base to be present.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve baseline commit
+        id: baseline
+        env:
+          FULL_SCAN: '${{ inputs.semgrep_full_scan }}'
+          BASE_SHA: '${{ github.event.pull_request.base.sha }}'
+        run: |-
+          set -euo pipefail
+
+          # Empty commit means "report every finding": any event that is not a pull_request,
+          # and PRs when the caller opts in explicitly.
+          if [[ "${FULL_SCAN}" == 'true' || -z "${BASE_SHA}" ]]; then
+            echo 'commit=' >>"${GITHUB_OUTPUT}"
+            echo 'Scope: whole repository.'
+            exit 0
+          fi
+
+          # HEAD is the PR's merge commit. Its merge base with the base branch is the code
+          # before the PR, so Semgrep reports a finding only if the PR introduced it.
+          if ! merge_base="$(git merge-base "${BASE_SHA}" HEAD 2>/dev/null)"; then
+            echo "::warning::Could not compute a merge base for ${BASE_SHA} and HEAD; scanning the whole repository."
+            echo 'commit=' >>"${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "commit=${merge_base}" >>"${GITHUB_OUTPUT}"
+          echo "Scope: findings introduced since ${merge_base}."
+
+      - name: Scan code with Semgrep
+        env:
+          CONFIG: '${{ inputs.semgrep_config }}'
+          EXIT_CODE: '${{ inputs.semgrep_exit_code }}'
+          BASELINE: '${{ steps.baseline.outputs.commit }}'
+        run: |-
+          set -euo pipefail
+
+          read -r -a configs <<<"${CONFIG}"
+          if [[ ${#configs[@]} -eq 0 ]]; then
+            echo '::error::semgrep_config is empty; pass at least one ruleset.'
+            exit 1
+          fi
+          if [[ "${EXIT_CODE}" != '0' && "${EXIT_CODE}" != '1' ]]; then
+            echo "::error::semgrep_exit_code must be \"0\" or \"1\", got \"${EXIT_CODE}\"."
+            exit 1
+          fi
+
+          args=(semgrep scan --metrics=off --disable-version-check
+            --json-output=/out/semgrep.json --sarif-output=/out/semgrep.sarif)
+          for config in "${configs[@]}"; do
+            args+=(--config "${config}")
+          done
+          if [[ -n "${BASELINE}" ]]; then
+            args+=(--baseline-commit "${BASELINE}")
+          fi
+          # Without --error Semgrep exits 0 on findings but still fails on a broken scan
+          # (a ruleset that won't download, a bad config), so report-only never hides that.
+          if [[ "${EXIT_CODE}" == '1' ]]; then
+            args+=(--error)
+          fi
+
+          # Outside the checkout: --baseline-commit refuses to run on a working tree with changes.
+          results_dir="${RUNNER_TEMP}/semgrep-results"
+          mkdir -p "${results_dir}"
+          docker pull --quiet "${SEMGREP_IMAGE}"
+          # Run as the runner's user so git accepts the checkout's ownership and the results
+          # stay readable by the upload step.
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --env HOME=/tmp \
+            --volume "${GITHUB_WORKSPACE}:/src" \
+            --volume "${results_dir}:/out" \
+            --workdir /src \
+            "${SEMGREP_IMAGE}" "${args[@]}"
+
+      - name: Write job summary
+        if: ${{ !cancelled() }}
+        env:
+          CONFIG: '${{ inputs.semgrep_config }}'
+          BASELINE: '${{ steps.baseline.outputs.commit }}'
+          BLOB_URL: '${{ github.server_url }}/${{ github.repository }}/blob/${{ github.event.pull_request.head.sha || github.sha }}'
+        run: |-
+          set -euo pipefail
+
+          json="${RUNNER_TEMP}/semgrep-results/semgrep.json"
+          max_rows=50
+
+          summary() {
+            echo '## Semgrep code scan'
+            echo
+            if [[ ! -s "${json}" ]]; then
+              echo 'No results: the scan did not finish. See the "Scan code with Semgrep" step log.'
+              return
+            fi
+
+            if [[ -n "${BASELINE}" ]]; then
+              echo "**Scope:** findings this pull request introduces (baseline \`${BASELINE:0:12}\`)"
+            else
+              echo '**Scope:** whole repository'
+            fi
+            echo
+            echo "**Rulesets:** \`${CONFIG}\`"
+            echo
+
+            local total errors
+            total="$(jq '.results | length' "${json}")"
+            errors="$(jq '.errors | length' "${json}")"
+            if [[ "${total}" -eq 0 ]]; then
+              echo '**Findings:** none'
+            else
+              echo "**Findings:** ${total} ($(jq -r '.results | group_by(.extra.severity)
+                | map("\(.[0].extra.severity): \(length)") | join(", ")' "${json}"))"
+            fi
+            if [[ "${errors}" -gt 0 ]]; then
+              echo
+              echo "**Scan errors:** ${errors} (rule timeouts or files Semgrep could not parse; listed in \`semgrep.json\`)"
+            fi
+            if [[ "${total}" -eq 0 ]]; then
+              return
+            fi
+
+            echo
+            echo '| Severity | Rule | Location | Message |'
+            echo '| --- | --- | --- | --- |'
+            jq -r --arg blob "${BLOB_URL}" --argjson max "${max_rows}" '
+              def rank: {"CRITICAL": 0, "ERROR": 0, "HIGH": 0, "WARNING": 1, "MEDIUM": 1}[.] // 2;
+              def cell: gsub("[\r\n]+"; " ") | gsub("\\|"; "\\|");
+              .results
+              | sort_by((.extra.severity | rank), .path, .start.line)
+              | .[:$max][]
+              | "| \(.extra.severity) | `\(.check_id)` | [\(.path):\(.start.line)](\($blob)/\(.path)#L\(.start.line)) | \(.extra.message | cell | .[0:200]) |"
+            ' "${json}"
+            if [[ "${total}" -gt "${max_rows}" ]]; then
+              echo
+              echo "Showing the first ${max_rows} of ${total}, most severe first. The \`semgrep-results\` artifact has all of them."
+            fi
+            echo
+            # shellcheck disable=SC2016 # literal backticks: Markdown code, not a command
+            echo 'To mark a false positive, add `// nosemgrep: <rule id>` with the reason on the flagged line.'
+          }
+
+          summary >>"${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload Semgrep results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7
+        with:
+          name: semgrep-results
+          path: '${{ runner.temp }}/semgrep-results/'
+          if-no-files-found: warn
+          # A re-run of the job uploads again under the same name.
+          overwrite: true
