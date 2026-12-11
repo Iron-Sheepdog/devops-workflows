@@ -8,16 +8,16 @@ Instead of duplicating CI/CD logic in every application repository, common autom
 
 | Workflow                         | File                                                                           | Description                                                                                                                                                                                                                                                                                                                                                               |
 | -------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Deterministic Security Scans** | [`.github/workflows/security-scans.yml`](.github/workflows/security-scans.yml) | Runs [Gitleaks](https://github.com/gitleaks/gitleaks) (hardcoded-secret detection — the PR's own commits on a pull request, the full history otherwise) and [Trivy](https://github.com/aquasecurity/trivy) (dependency CVE scanning) in parallel. Hard, repeatable baselines for problems LLMs are unreliable at.                                                         |
+| **Deterministic Security Scans** | [`.github/workflows/security-scans.yml`](.github/workflows/security-scans.yml) | Runs [Gitleaks](https://github.com/gitleaks/gitleaks) (hardcoded-secret detection — the PR's own commits on a pull request, the full history otherwise) and [Trivy](https://github.com/aquasecurity/trivy) (dependency CVE scanning) and [Semgrep](https://github.com/semgrep/semgrep) (static analysis of our own code for injection and input-validation flaws) in parallel. Hard, repeatable baselines for problems LLMs are unreliable at. |
 | **Gemini Code Review**           | [`.github/workflows/gemini-review.yml`](.github/workflows/gemini-review.yml)   | Runs an automated code review on pull requests using the official [`google-github-actions/run-gemini-cli`](https://github.com/google-github-actions/run-gemini-cli) action and the [code-review extension](https://github.com/gemini-cli-extensions/code-review). Findings are posted as inline PR review comments plus a summary, with severity levels (Critical → Low). |
 | **PR Title Lint**                | [`.github/workflows/pr-title-lint.yml`](.github/workflows/pr-title-lint.yml)   | Validates that the PR title is a Conventional Commit message. Needed by any repo that squash-merges with `squash_merge_commit_title: PR_TITLE`, since the PR title is what lands on `main` and what release-please parses for the next version bump.                                                                                                                      |
 
 ## 🚀 Usage — Hybrid Guardrails (recommended)
 
-Run the deterministic security baseline first, and only spend an AI review on PRs that clear it. This is the **recommended default** for every repo: it pairs the hard, repeatable checks (Gitleaks + Trivy) with the more exploratory Gemini code review, without wasting an AI pass on a PR that fails the baseline.
+Run the deterministic security baseline first, and only spend an AI review on PRs that clear it. This is the **recommended default** for every repo: it pairs the hard, repeatable checks (Gitleaks, Trivy and Semgrep) with the more exploratory Gemini code review, without wasting an AI pass on a PR that fails the baseline.
 
 > [!NOTE]
-> We run the **Gitleaks CLI binary** directly rather than `gitleaks/gitleaks-action`, because that action requires a **paid license** to scan repositories owned by an organization. The Trivy action is **pinned to a commit SHA** — `trivy-action` has been the target of supply-chain attacks via mutable tags, so never pin it to `@master` or a version tag.
+> We run the **Gitleaks CLI binary** directly rather than `gitleaks/gitleaks-action`, because that action requires a **paid license** to scan repositories owned by an organization. The Trivy action is **pinned to a commit SHA** — `trivy-action` has been the target of supply-chain attacks via mutable tags, so never pin it to `@master` or a version tag. Semgrep runs the free Community Edition from its official image, pinned by digest for the same reason.
 
 ### Prerequisites
 
@@ -109,6 +109,10 @@ jobs:
 | `run_gitleaks`          | `true`          | Toggle the Gitleaks job.                                                     |
 | `run_trivy`             | `true`          | Toggle the Trivy job.                                                        |
 | `gitleaks_full_history` | `false`         | Scan the whole history even on a pull request. Non-PR events always do.      |
+| `run_semgrep`           | `true`          | Toggle the Semgrep job.                                                      |
+| `semgrep_config`        | `p/javascript p/typescript p/react p/nodejsscan p/secrets` | Space-separated Semgrep rulesets: registry names (`p/python`, `p/terraform`) or rule files in your repo. |
+| `semgrep_exit_code`     | `"0"`           | Semgrep exit code on findings. `"0"` = report-only; `"1"` = fail the build.  |
+| `semgrep_full_scan`     | `false`         | Report every finding in the repo even on a pull request. Non-PR events always do. |
 
 ### What Gitleaks scans
 
@@ -120,6 +124,42 @@ Full-history scanning keeps its own value, since newer Gitleaks releases ship ru
 
 > [!TIP]
 > GitHub's native [secret scanning with push protection](https://docs.github.com/en/code-security/secret-scanning/introduction/about-push-protection) is the stronger control where it is available, because it rejects the push before the secret ever enters history. Treat this job as the second layer, not the only one.
+
+### What Semgrep scans
+
+Semgrep looks at our own source code for insecure patterns: injection, path traversal, unsafe regexes, hardcoded credentials and similar. That's the gap Gitleaks (secrets in history) and Trivy (known CVEs in dependencies) leave open, and the evidence the SOC 2 Input Validation control asks for. It runs the free Community Edition CLI with community rulesets, with no Semgrep account and no token. Set `semgrep_config` for a repo that isn't JavaScript or TypeScript, for example `p/python` or `p/terraform`.
+
+On a `pull_request` event it reports **only the findings the PR introduces**: Semgrep scans the PR and compares it with the merge base (`--baseline-commit`), so an old finding never shows up on someone else's PR. Every other event scans the whole repo, and a PR can opt into that with `semgrep_full_scan: true`.
+
+Results don't go to GitHub's Security tab, because uploading SARIF to code scanning needs paid GitHub Code Security on private repos. Instead:
+
+- **Job summary:** each run's summary page lists the findings, most severe first, with links to the code.
+- **Artifact:** `semgrep-results` holds the full `semgrep.sarif` and `semgrep.json`.
+
+It is report-only by default (`semgrep_exit_code: "0"`): findings don't fail the build, but a broken scan (a ruleset that won't download, a bad config) still does. To mark a false positive, add `// nosemgrep: <rule id>` with the reason on the flagged line. To skip generated or vendored files, add a [`.semgrepignore`](https://semgrep.dev/docs/ignoring-files-folders-code) at the repo root.
+
+#### Weekly full scan
+
+Scheduled runs only happen on the default branch, so each repo adds its own small caller. This one scans the whole repo every Monday and can be started by hand from the Actions tab:
+
+```yaml
+name: Semgrep weekly scan
+
+on:
+  schedule:
+    - cron: '0 9 * * 1' # Mondays 09:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep:
+    uses: Iron-Sheepdog/devops-workflows/.github/workflows/security-scans.yml@v2
+    with:
+      run_gitleaks: false
+      run_trivy: false
+```
 
 ### How the Gemini review works
 
@@ -305,7 +345,7 @@ jobs:
     uses: Iron-Sheepdog/devops-workflows/.github/workflows/security-scans.yml@v2
 ```
 
-No secrets or API keys required — both tools run free. See [Optional inputs — Security Scans](#optional-inputs--security-scans) above.
+No secrets or API keys required — all three tools run free. See [Optional inputs — Security Scans](#optional-inputs--security-scans) above.
 
 ### PR Title Lint only
 
